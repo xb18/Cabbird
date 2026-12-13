@@ -14,7 +14,7 @@
 | `cabbird.unity.il2cpp` | `unity-il2cpp` |
 | `cabbird.core` 的 `read_memory` / `write_memory` / `patch_memory` | `memory-read` / `memory-write` |
 
-## 1. `cabbird.interop.hook`（v1）
+## 1. `cabbird.interop.hook`（v1 / v2）
 
 ```c
 typedef enum CabbirdHookKindV1 {
@@ -44,6 +44,71 @@ typedef struct CabbirdHookRequestV1 {
 > `begin_callback` / `end_callback` 不是可选的礼节。没有租约时，宿主在卸载流程里
 > **排空在飞回调**这一步无法知道你的代码还在栈上，于是它会在你还在执行时报告「已排空」
 > 并卸载 DLL。`plugins/DamageReplay` 的 detour 就是按这个模式写的。
+
+### V2 生命周期与共享调用链
+
+以相同服务 ID 查询最低版本 2，得到 `CabbirdHookServiceV2`，capability 仍为 `interop-hook`。
+表的 V1 前缀与所有旧结构布局保持不变；最低版本 1 仍返回 V1 表。
+V1 `create` 先写回 `original` 和 handle 再启用，V2 `create_v2` 默认禁用。
+
+| V2 入口 | 合同 |
+|---|---|
+| `create_v2(user, spec, info)` | 校验 `struct_size`，返回 Scope 所有的 handle、规范目标与固定地址的 `original` 存根 |
+| `enable` / `disable` | 幂等切换逻辑节点，只更新宿主 RW 数据指针，不重新打补丁或挂起线程 |
+| `state` | 返回启用状态、优先级、链位置、逻辑节点总数和近似在飞回调数；禁用节点位置为 `UINT32_MAX` |
+| `read_original_bytes` | 读取内存并叠加宿主保存的原始序言，供已被 Hook 目标的入口验证使用 |
+| `release` | 摘链并在锁外排空回调，仅最后一个节点离开时撤销物理补丁；detour 内自释放返回 `CONFLICT` |
+
+同一规范代码地址只安装一个物理锚点，多个插件按 `priority` 降序、同优先级注册顺序组成调用链。
+插件优先级钳制到 `[-1000, 1000]`，宿主关键 Hook 使用范围外的保留优先级。
+`original` 调用当前节点之后的节点，最后才到原函数；它不是绕过其他插件的原始 trampoline。
+节点可短路返回，也可禁用或乱序释放；存量 V1 插件自动参与同一链。
+调用方仍须保证所有共享入口使用一致的原生 ABI。
+
+| `CabbirdHookSpecV2.kind` | 目标字段 |
+|---|---|
+| `FUNCTION` | `target` 为代码入口 |
+| `EXPORT` | `module_name` 与 `symbol_or_pattern` 为已加载 DLL 和导出名称 |
+| `IAT` | `module_name` 为导入方（空值为主程序），`secondary_name` 为被导入 DLL，符号名或 `ordinal_or_index` 定位 IAT 槽 |
+| `VTABLE_SLOT` | `target` 为对齐的函数指针变量或共享虚表槽地址 |
+| `OBJECT_VTABLE` | `target` 为活对象，`ordinal_or_index` 与 `vtable_method_count` 指定影子虚表槽；保留 MSVC RTTI 头 |
+| `SIGNATURE` | `module_name`、`secondary_name` 节名与 `symbol_or_pattern` 模式；额外要求 `interop-signature`，仅 Lifecycle / Worker 可创建 |
+
+代码入口默认追踪同模块 JMP 桩和映像内的间接导入桩，遇宿主锚点或外部直接跳转时停止。
+`NO_FOLLOW_JMP` 禁用规范化；`START_ENABLED` 请求创建时启用。
+对象和函数指针槽必须存活到撤销成功，宿主不会覆盖已被第三方接管的槽值。
+宿主保留原始序言快照，因此后续 Profile 校验不会把自身补丁误判为版本失配。
+签名 v1/v3 与 layout 扫描在实时节区结果之外补查被覆盖的小窗口，并按地址去重，保留多目标冲突检测。
+返回的宿主分派存根不可作为新的物理 Hook 目标，其 RX 代码页始终保持不可写。
+最后一个节点退出时，宿主先恢复物理入口，再将存根改为透传到已恢复的入口，
+最后在锁外确认线程 RIP 与返回栈均不再引用 trampoline，才释放后端代码。
+即使回调租约因停止而被拒绝，已经开始的透传调用仍可安全返回；静止检查超时则保留 trampoline。
+
+### C++20 封装
+
+[`hook.hpp`](../../include/cabbird/sdk/hook.hpp) 提供 `HookProvider` 与 `Hook<Ret(Args...)>`。
+工厂覆盖地址、导出、导入、函数指针变量、对象虚表和签名；返回对象不可移动，可在稳定地址上原地重新创建。
+
+```cpp
+cabbird::sdk::Hook<void(int)> hook;
+void CABBIRD_CALL Detour(int value) {
+    auto lease = hook.EnterCallback();
+    auto next = hook.Original();
+    if (!lease) { next(value); return; }
+    next(value);
+}
+// Game/Render 不得通过签名工厂扫描，target 来自已验证兼容证据
+void Install(const CabbirdHostApiV1* host, uintptr_t target) {
+    cabbird::sdk::HookProvider provider(host);
+    if (cabbird::sdk::Succeeded(provider.FromAddress(hook, target, &Detour, "example.update")))
+        static_cast<void>(hook.Enable());
+}
+```
+
+先在禁用态初始化回调所需状态，再 `Enable()`。析构自动 `Release()`，失败必须由宿主隔离该代 DLL。
+`OriginalDisposeSafe()` 在释放后仍指向宿主保留的透传存根，其有效期到该进程 HookManager 销毁为止。
+回调租约必须在取得它的线程按嵌套逆序归还，不能保存到任务或跨线程转移。
+Scope 关闭后租约失败的 detour 只调用 `Original()`；卸载超时保留 DLL 与宿主存根，其余节点继续运行。
 
 ## 2. `cabbird.interop.patch`（v1）
 
@@ -195,7 +260,7 @@ C++ 插件可以用 [`include/cabbird/sdk/il2cpp.hpp`](../../include/cabbird/sdk
 |---|---|
 | `cabbird::mem` 原始内存层 | `src/mem/` |
 | `cabbird.unity.il2cpp` 的宿主实现 | `src/game/azur/azur_unity_adapter.cpp`，底层导出绑定位于 `src/mem/il2cpp.cpp` |
-| hook / patch 的宿主实现 | `src/hook/`、`src/plugin/` |
+| hook / patch 的宿主实现 | `third_party/ABCFramework/core/hook/`、`src/plugin/` |
 | signature 的宿主实现 | `src/services/signature_updater.cpp`、`src/plugin/scoped_platform_services.cpp` |
 
 > 判断可用性请用运行时事实：`query_service` 返回 `UNAVAILABLE` 就是没有；不要根据本文档假设。

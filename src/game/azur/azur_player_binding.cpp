@@ -202,7 +202,8 @@ struct PlayerMotionState {
         std::uintptr_t movement{}, component{};
         std::uint64_t order{};
     };
-    std::unique_ptr<HookManager> hooks;
+    std::shared_ptr<HookManager> hooks;
+    HookCreateInfo move_hook, tick_hook;
     std::uintptr_t move_entry{}, tick_entry{};
     NativeMove original_move{};
     NativeTick original_tick{};
@@ -346,9 +347,9 @@ struct PlayerMotionState {
     }
     static std::int32_t __fastcall Move(il2cpp::Il2CppObject* self, const MotionVector3* velocity,
         float delta, const il2cpp::MethodInfo* method) noexcept {
-        const auto state = g_motion_owner.load(std::memory_order_acquire);
+        const auto state = callback_owner.load(std::memory_order_acquire);
         if (!state || !state->original_move) return 0;
-        auto lease = state->hooks->AcquireCallback(kMotionOwner, state->generation, reinterpret_cast<void*>(state->move_entry));
+        auto lease = state->hooks->AcquireCallback(state->move_hook.id);
         Intent intent;
         bool selected{};
         try { selected = lease && state->Select(reinterpret_cast<std::uintptr_t>(self), false, intent); }
@@ -372,9 +373,9 @@ struct PlayerMotionState {
         } catch (...) { return 0; }
     }
     static void __fastcall Tick(il2cpp::Il2CppObject* self, float delta, const il2cpp::MethodInfo* method) noexcept {
-        const auto state = g_motion_owner.load(std::memory_order_acquire);
+        const auto state = callback_owner.load(std::memory_order_acquire);
         if (!state || !state->original_tick) return;
-        auto lease = state->hooks->AcquireCallback(kMotionOwner, state->generation, reinterpret_cast<void*>(state->tick_entry));
+        auto lease = state->hooks->AcquireCallback(state->tick_hook.id);
         Intent intent;
         bool selected{};
         try { selected = lease && state->Select(reinterpret_cast<std::uintptr_t>(self), true, intent); }
@@ -385,7 +386,13 @@ struct PlayerMotionState {
             else state->original_tick(self, delta, method);
         } catch (...) {}
     }
+    // Admission and teardown ownership use g_motion_owner; callbacks retain a
+    // fully prepared generation so a late passthrough never reads cleared state.
+    inline static std::atomic<std::shared_ptr<PlayerMotionState>> callback_owner;
 };
+
+PlayerMotionCoordinator::PlayerMotionCoordinator(std::shared_ptr<HookManager> hooks)
+    : hooks_(hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend())) {}
 
 bool PlayerMotionCoordinator::Acquire(const UnityBuildProfile& profile, std::uint64_t generation,
     const CabbirdUnityPlayerMotionRequestV1& request, CabbirdGenerationHandleV1& handle, std::string& reason) {
@@ -430,16 +437,22 @@ bool PlayerMotionCoordinator::Acquire(const UnityBuildProfile& profile, std::uin
         state->set_ground = reinterpret_cast<NativeGround>(ground.address);
         state->move_entry = move.address; state->tick_entry = tick.address;
         state->generation = generation; state->game_thread = GetCurrentThreadId();
-        state->hooks = std::make_unique<HookManager>(CreateMinHookBackend());
+        state->hooks = hooks_;
         state_.store(state, std::memory_order_release);
         active = state;
         g_motion_owner.store(state, std::memory_order_release);
-        if (!state->hooks->Create(kMotionOwner, generation, "player-motion.move", reinterpret_cast<void*>(move.address),
-                reinterpret_cast<void*>(&PlayerMotionState::Move), reinterpret_cast<void**>(&state->original_move)) ||
-            !state->hooks->Create(kMotionOwner, generation, "player-motion.recovery", reinterpret_cast<void*>(tick.address),
-                reinterpret_cast<void*>(&PlayerMotionState::Tick), reinterpret_cast<void**>(&state->original_tick)) ||
-            !state->hooks->EnableOwner(kMotionOwner, generation)) {
+        if (!state->hooks->CreateHook(kMotionOwner, generation, "player-motion.move", reinterpret_cast<void*>(move.address),
+                reinterpret_cast<void*>(&PlayerMotionState::Move), &state->move_hook, {9000}) ||
+            !state->hooks->CreateHook(kMotionOwner, generation, "player-motion.recovery", reinterpret_cast<void*>(tick.address),
+                reinterpret_cast<void*>(&PlayerMotionState::Tick), &state->tick_hook, {9000})) {
             reason = "shared native player motion hooks could not be installed";
+            static_cast<void>(Stop(std::chrono::seconds(5))); return false;
+        }
+        state->original_move = reinterpret_cast<NativeMove>(state->move_hook.original);
+        state->original_tick = reinterpret_cast<NativeTick>(state->tick_hook.original);
+        PlayerMotionState::callback_owner.store(state,std::memory_order_release);
+        if (!state->hooks->EnableOwner(kMotionOwner, generation)) {
+            reason = "native player motion hooks could not be enabled";
             static_cast<void>(Stop(std::chrono::seconds(5))); return false;
         }
     }

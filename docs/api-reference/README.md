@@ -10,7 +10,7 @@
 3. [平台作用域服务](platform-services.md) — config / storage / scheduler / localization / json / commands / notifications。
 4. [UI 服务](ui-services.md) — 窗口、字体、纹理、输入，以及 ESP 绘制。
 5. [Unity 服务](unity-services.md) — entities / transform / player / player-teleport / player-motion / dump / overlay。
-6. [Interop 与内存](interop-and-memory.md) — hook / patch / signature / IL2CPP。
+6. [Interop 与内存](interop-and-memory.md) — Hook V1/V2、共享调用链、优先级、`hook.hpp`、patch / signature / IL2CPP。
 7. [兼容资料与元数据](compatibility-profiles.md) — 包内 Profile、独立只读 Unity 元数据解析。
 8. [插件间 IPC](ipc.md) — 端点、模式、affinity、错误码。
 9. [WebSocket 广播](websocket.md)与[本机网页](web.md) — 本机消息队列、带令牌的网页应用与 Worker 回调。
@@ -19,10 +19,11 @@
 
 ### 版本化
 
-- 每个跨边界结构体都带 `V1` 后缀、以 `struct_size` 开头（能中间增长的还有 `reserved`）。
+- 跨边界结构体带版本后缀、以 `struct_size` 开头（能中间增长的还有 `reserved`）。
   **宿主在调用前写入 `struct_size`**，因此新宿主 + 旧插件可以同时正确。
 - 服务表还有 `service_version`。服务**只增不改**：新入口追加在末尾，`struct_size` 变大，
   旧插件照常工作（`include/cabbird/sdk/services/unity.h` 开头就把这条写成了硬规则）。
+- Hook 与 Unity 方法 Hook 以服务版本 2 追加生命周期入口，保留插件 ABI v1 和原有服务前缀。
 - SDK 版本与插件 ABI 版本分开：`CABBIRD_SDK_VERSION_*` 与 `CABBIRD_PLUGIN_API_V1_MAJOR/MINOR`
   （`version.h`）。当前 SDK `1.0.0`，插件 ABI `1.0`。
 

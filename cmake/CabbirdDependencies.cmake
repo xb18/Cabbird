@@ -104,6 +104,5 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(miniz)
 
-add_library(cabbird_miniz STATIC "${miniz_SOURCE_DIR}/miniz.c")
-target_include_directories(cabbird_miniz PUBLIC "${miniz_SOURCE_DIR}")
-target_compile_options(cabbird_miniz PRIVATE /w)
+add_library(cabbird_miniz INTERFACE)
+target_link_libraries(cabbird_miniz INTERFACE abc_miniz)

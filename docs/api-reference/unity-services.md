@@ -352,3 +352,23 @@ Worker 负责。返回失败或超时会隔离该 generation 并保留 DLL/conte
 需要调用 IL2CPP 时，通过该 lease 调用方法 Hook 服务的 `with_runtime` 借用局部 v2 表；
 后台 detour 不能取得 Game runtime，只能透传。`refresh` 失配后按不可用处理，直到撤销并重新创建。
 `release` 与 Scope 停止均先关闭来源、排空回调，再移除资源；失败保留资源并隔离该代插件。
+
+### 方法 Hook V2
+
+最低版本 2 返回 `CabbirdUnityMethodHookServiceV2`，服务 ID、capability 和 V1 前缀不变。
+新增 `create_v2`、`enable`、`disable`；`CabbirdUnityMethodHookSpecV2` 使用相同方法形状与 ABI evidence，
+增加 `flags`、`priority`，取消调用方 `passthrough` 输出槽。默认创建为禁用态，先保存返回值和上下文再启用。
+
+AOT 方法与 `interop.hook` 的地址、导出或签名 Hook 共享规范代码锚点；解释执行方法以
+`MethodInfo` 身份共享一个宿主派发槽锚点。所有别名只替换为宿主入口，`refresh` 由整条链共用，
+第二个插件不会因第一个插件已写入宿主存根而误报所有权丢失。已有 Hook 不影响原始入口字节校验。
+同一目标按优先级降序和同优先级 FIFO 调用，禁用或释放中间节点不改变其他插件的物理补丁。
+
+`cabbird::sdk::UnityMethodHook<Ret(Args...)>` 提供原地 `Reset`、`Enable`、`Disable`、`Release`、
+`Refresh`、`EnterCallback`、`Original` 和 `OriginalDisposeSafe`。
+`MatchesMethod(actual)` 对解释执行 Hook 检查精确 opaque 方法身份，对 AOT 返回 true。
+持有 `EnterCallback()` 返回的守卫时，用 `WithRuntime(guard, callback, user)` 借用 Game runtime，
+不得缓存 IL2CPP 表或在其他线程使用守卫。创建与刷新仍只允许活动 Game 域。
+
+实际卸载映像前，宿主检查其他线程的 RIP 与返回栈是否仍引用插件或包内私有 DLL，
+在截止时间内未静止的 generation 保持隔离，不能提前释放映像。

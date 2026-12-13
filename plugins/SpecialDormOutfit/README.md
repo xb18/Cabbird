@@ -53,7 +53,7 @@
 ## 相容性與範圍
 
 > [!IMPORTANT]
-> 本插件使用 `UpdateSource.RunAfterLateUpdate`。BetterPose 與 CharacterScale 的「相機隨模型後退」也使用此入口，宿主只允許一個所有者，不能保證同時運作。入口被占用時本插件會記錄錯誤並保留原模型，不會覆蓋其他插件的 Hook
+本插件與 BetterPose、CharacterScale 共用 `UpdateSource.RunAfterLateUpdate` 的宿主 Hook 鏈，可同時啟用並獨立停用或重載
 
 不要讓 DormOutfit、AppearanceTools 或其他模型替換插件同時接管相同角色。舊 XiaoyuSpecialOutfit 和本插件不能同時套用小玉；本插件不會修改其他插件的設定或程式
 
